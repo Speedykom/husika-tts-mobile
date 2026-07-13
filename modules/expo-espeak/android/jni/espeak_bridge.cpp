@@ -5,6 +5,7 @@
 #include <fstream>
 #include <cstring>
 #include <cstdint>
+#include <cctype>
 
 extern "C" {
 #include <espeak-ng/espeak_ng.h>
@@ -194,6 +195,54 @@ Java_expo_modules_espeak_ExpoEspeakModule_nativeSynthesize(
 }
 
 // ---------------------------------------------------------------------------
+// Clause ending punctuation → canonical Piper pause token.
+// ---------------------------------------------------------------------------
+static const char *clauseTerminatorFor(uint32_t codepoint) {
+    switch (codepoint) {
+        case 0x002C: // ,
+        case 0x060C: // ، Arabic comma
+        case 0x1363: // ፣ Ethiopic comma
+            return ",";
+        case 0x002E: // .
+        case 0x1362: // ። Ethiopic full stop
+        case 0x2026: // … ellipsis
+            return ".";
+        case 0x003F: // ?
+        case 0x061F: // ؟ Arabic question mark
+            return "?";
+        case 0x0021: // !
+            return "!";
+        case 0x003B: // ;
+        case 0x061B: // ؛ Arabic semicolon
+        case 0x1364: // ፤ Ethiopic semicolon
+            return ";";
+        case 0x003A: // :
+            return ":";
+        default:
+            return nullptr;
+    }
+}
+
+static uint32_t decodeUtf8(const unsigned char *s, int &len) {
+    unsigned char c = s[0];
+    if ((c & 0x80) == 0) {
+        len = 1;
+        return c;
+    } else if ((c & 0xE0) == 0xC0) {
+        len = 2;
+        return ((c & 0x1Fu) << 6) | (s[1] & 0x3Fu);
+    } else if ((c & 0xF0) == 0xE0) {
+        len = 3;
+        return ((c & 0x0Fu) << 12) | ((s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+    } else if ((c & 0xF8) == 0xF0) {
+        len = 4;
+        return ((c & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
+    }
+    len = 1;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
 // JNI: phonemize text → tab-separated IPA phoneme tokens (for Piper TTS)
 // Returns empty string on failure.
 // Word boundaries are represented by a " " (space) token between words.
@@ -227,17 +276,46 @@ Java_expo_modules_espeak_ExpoEspeakModule_nativePhonemize(
     g_phoneme_buffer.clear();
     g_phonemize_mode = true;
 
-    espeak_Synth(
-        text,
-        strlen(text) + 1,
-        0,              // position
-        POS_CHARACTER,
-        0,              // end position
-        espeakCHARS_UTF8,
-        nullptr,
-        nullptr
-    );
-    espeak_Synchronize();
+    auto phonemizeSegment = [](const std::string &seg) {
+        size_t start = seg.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return;
+        size_t end = seg.find_last_not_of(" \t\r\n");
+        std::string trimmed = seg.substr(start, end - start + 1);
+
+        espeak_Synth(
+            trimmed.c_str(),
+            trimmed.size() + 1,
+            0,              // position
+            POS_CHARACTER,
+            0,              // end position
+            espeakCHARS_UTF8,
+            nullptr,
+            nullptr
+        );
+        espeak_Synchronize();
+    };
+
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+    std::string segment;
+    while (*p != '\0') {
+        int len = 1;
+        uint32_t cp = decodeUtf8(p, len);
+        const char *term = clauseTerminatorFor(cp);
+
+        bool isDecimalPoint = cp == 0x002E &&
+                               !segment.empty() && isdigit((unsigned char) segment.back()) &&
+                               isdigit((unsigned char) *(p + len));
+
+        if (term != nullptr && !isDecimalPoint) {
+            phonemizeSegment(segment);
+            segment.clear();
+            g_phoneme_buffer.push_back(term);
+        } else {
+            segment.append(reinterpret_cast<const char *>(p), len);
+        }
+        p += len;
+    }
+    phonemizeSegment(segment);
 
     g_phonemize_mode = false;
 
