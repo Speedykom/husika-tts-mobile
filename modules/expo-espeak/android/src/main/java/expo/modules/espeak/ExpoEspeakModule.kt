@@ -139,6 +139,12 @@ class ExpoEspeakModule : Module() {
     // Piper on-device synthesis via ONNX Runtime
     // -----------------------------------------------------------------------
 
+    // explicit silence added between clauses
+    private val CLAUSE_GAP_MS = mapOf(
+        "," to 150, ";" to 200, ":" to 200,
+        "." to 300, "!" to 300, "?" to 300
+    )
+
     private suspend fun piperSynthesize(
         text: String,
         onnxPath: String,
@@ -166,82 +172,116 @@ class ExpoEspeakModule : Module() {
         val phonemeTokens = if (rawPhonemes.isBlank()) emptyList()
                             else rawPhonemes.split("\t")
 
-        // 3. Build input ID sequence using Piper's pad-interspersion algorithm:
-        //    BOS, PAD, (phoneme, PAD)×N, EOS
-        //    Source: piper-phonemize/src/phoneme_ids.cpp — interspersePad=true by default.
-        val ids = mutableListOf<Long>()
+        data class Clause(val tokens: List<String>, val gapMs: Int)
+
+        val clauses = mutableListOf<Clause>()
+        var current = mutableListOf<String>()
+        for (token in phonemeTokens) {
+            val gap = CLAUSE_GAP_MS[token]
+            if (gap != null) {
+                current.add(token) // keep the punctuation in its own clause for intonation
+                clauses.add(Clause(current, gap))
+                current = mutableListOf()
+            } else if (token == " " && current.isEmpty()) {
+                // drop the word-boundary space carried over from the previous clause
+            } else {
+                current.add(token)
+            }
+        }
+        clauses.add(Clause(current, 0))
+
+        if (clauses.all { it.tokens.isEmpty() }) {
+            throw RuntimeException("Piper: phonemization produced no IDs for text: $text")
+        }
+
+        
         val padIds = phonemeIdMap["_"] ?: longArrayOf(0L)
         val bosIds = phonemeIdMap["^"] ?: longArrayOf(1L)
         val eosIds = phonemeIdMap["\$"] ?: longArrayOf(2L)
 
-        fun addPad() { padIds.forEach { ids.add(it) } }
-
-        fun addSymbol(symbol: String) {
-            val direct = phonemeIdMap[symbol]
-            if (direct != null) {
-                direct.forEach { ids.add(it) }
-                addPad()
-            } else {
-                // Multi-char diphthong (e.g. "əʊ", "aʊ", "eɪ") — each codepoint
-                // is its own phoneme entry followed by its own pad.
-                symbol.codePoints().forEach { cp ->
-                    phonemeIdMap[String(Character.toChars(cp))]?.let { charIds ->
-                        charIds.forEach { ids.add(it) }
-                        addPad()
+        fun buildIds(tokens: List<String>): LongArray {
+            val ids = mutableListOf<Long>()
+            fun addPad() { padIds.forEach { ids.add(it) } }
+            fun addSymbol(symbol: String) {
+                val direct = phonemeIdMap[symbol]
+                if (direct != null) {
+                    direct.forEach { ids.add(it) }
+                    addPad()
+                } else {
+                    // Multi-char diphthong (e.g. "əʊ", "aʊ", "eɪ") — each codepoint
+                    // is its own phoneme entry followed by its own pad.
+                    symbol.codePoints().forEach { cp ->
+                        phonemeIdMap[String(Character.toChars(cp))]?.let { charIds ->
+                            charIds.forEach { ids.add(it) }
+                            addPad()
+                        }
                     }
                 }
             }
+
+            bosIds.forEach { ids.add(it) }
+            addPad()
+            for (token in tokens) addSymbol(token)
+            eosIds.forEach { ids.add(it) }
+            return ids.toLongArray()
         }
 
-        bosIds.forEach { ids.add(it) }
-        addPad()
-        for (token in phonemeTokens) {
-            addSymbol(token)
-        }
-        eosIds.forEach { ids.add(it) }  // no trailing pad after EOS
-
-        if (ids.isEmpty()) throw RuntimeException("Piper: phonemization produced no IDs for text: $text")
-
-        // 4. Run ONNX inference
+        // 5. Run ONNX inference per clause
         val env = OrtEnvironment.getEnvironment()
         val session = env.createSession(onnxPath, OrtSession.SessionOptions())
 
-        val seqLen = ids.size.toLong()
-        val inputTensor = OnnxTensor.createTensor(
-            env,
-            LongBuffer.wrap(ids.toLongArray()),
-            longArrayOf(1, seqLen)
-        )
-        val lengthsTensor = OnnxTensor.createTensor(
-            env,
-            LongBuffer.wrap(longArrayOf(seqLen)),
-            longArrayOf(1)
-        )
-        val scalesTensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(floatArrayOf(noiseScale, lengthScale, noiseW)),
-            longArrayOf(3)
-        )
-
-        val inputs = mapOf(
-            "input"        to inputTensor,
-            "input_lengths" to lengthsTensor,
-            "scales"       to scalesTensor
-        )
-        val results = session.run(inputs)
-        val audioTensor = results.get(0) as OnnxTensor
-        val floatBuf: FloatBuffer = audioTensor.floatBuffer
-
-        // 5. Convert float32 [-1,1] audio to int16 PCM
-        val numSamples = floatBuf.remaining()
-        val pcm = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val f = floatBuf.get().coerceIn(-1f, 1f)
-            pcm[i] = (f * 32767f).toInt().toShort()
+        fun runClause(ids: LongArray): FloatArray {
+            val seqLen = ids.size.toLong()
+            val inputTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1, seqLen))
+            val lengthsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(seqLen)), longArrayOf(1))
+            val scalesTensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(floatArrayOf(noiseScale, lengthScale, noiseW)),
+                longArrayOf(3)
+            )
+            val inputs = mapOf(
+                "input"        to inputTensor,
+                "input_lengths" to lengthsTensor,
+                "scales"       to scalesTensor
+            )
+            val results = session.run(inputs)
+            val audioTensor = results.get(0) as OnnxTensor
+            val floatBuf: FloatBuffer = audioTensor.floatBuffer
+            val samples = FloatArray(floatBuf.remaining())
+            floatBuf.get(samples)
+            results.close()
+            return samples
         }
 
-        results.close()
+        val fadeSamples = (sampleRate * 5 / 1000).coerceAtLeast(1) // 5ms
+        fun applyEdgeFade(samples: FloatArray) {
+            if (samples.size <= fadeSamples * 2) return
+            for (i in 0 until fadeSamples) {
+                val ramp = i.toFloat() / fadeSamples
+                samples[i] *= ramp
+                samples[samples.size - 1 - i] *= ramp
+            }
+        }
+
+        val allSamples = mutableListOf<Float>()
+        for (clause in clauses) {
+            if (clause.tokens.isNotEmpty()) {
+                val samples = runClause(buildIds(clause.tokens))
+                applyEdgeFade(samples)
+                samples.forEach { allSamples.add(it) }
+            }
+            if (clause.gapMs > 0) {
+                repeat(sampleRate * clause.gapMs / 1000) { allSamples.add(0f) }
+            }
+        }
+
         session.close()
+
+        val pcm = ShortArray(allSamples.size)
+        for (i in allSamples.indices) {
+            val f = allSamples[i].coerceIn(-1f, 1f)
+            pcm[i] = (f * 32767f).toInt().toShort()
+        }
 
         // 6. Write WAV and return path
         val outFile = File(context.cacheDir, "piper_${System.nanoTime()}.wav")
