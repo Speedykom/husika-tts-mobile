@@ -8,7 +8,7 @@ import {
   getPiperModelPath,
   PIPER_MODELS_DIR,
 } from "@/hooks/use-piper-download";
-import { synthesizeSpeech } from "@/services/husika-api";
+import { synthesizeSpeechDetailed } from "@/services/husika-api";
 import ExpoEspeak from "expo-espeak";
 
 // ExpoEspeak only works inside a native Android development build.
@@ -141,7 +141,17 @@ export function useTTS({
             }
           });
         } else {
-          const audioBase64 = await synthesizeSpeech(text, language.voice);
+          const { audioBase64, engine } = await synthesizeSpeechDetailed(
+            text,
+            language.voice,
+          );
+          // The server falls back to another voice when a fine-tuned model is not
+          // enabled. Never play that audio under the model's name.
+          if (language.engine === "finetuned" && !engine.endsWith("_vits")) {
+            throw new Error(
+              "This model is not enabled on the server. Enable it there, then try again.",
+            );
+          }
           const tempPath = `${FileSystem.cacheDirectory}husika_tts_${Date.now()}.wav`;
           await FileSystem.writeAsStringAsync(tempPath, audioBase64, {
             encoding: "base64",
