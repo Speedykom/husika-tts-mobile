@@ -43,3 +43,21 @@ export async function synthesizeSpeech(
 ): Promise<string> {
   return (await synthesizeSpeechDetailed(text, lang_code, speed)).audioBase64;
 }
+
+/**
+ * Language codes the server can really serve right now. A fine-tuned model
+ * only counts when its engine is enabled on the server; otherwise the server
+ * would quietly answer with another voice.
+ */
+export async function fetchServedCodes(): Promise<Set<string>> {
+  const res = await fetch(`${BASE_URL}/languages`, {
+    headers: { 'X-API-Key': API_KEY! },
+  });
+  if (!res.ok) throw new Error(`Husika API error ${res.status}`);
+  const data = (await res.json()) as Record<string, { engines_available?: string[] }>;
+  const served = new Set<string>();
+  for (const [code, info] of Object.entries(data)) {
+    if ((info.engines_available ?? []).length > 0) served.add(code);
+  }
+  return served;
+}
