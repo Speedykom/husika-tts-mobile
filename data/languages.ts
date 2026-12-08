@@ -1,4 +1,7 @@
-export type Engine = 'cloud' | 'offline' | 'piper';
+import { FINETUNED_MODELS } from './finetuned-models';
+
+// 'finetuned' = in-house Toposa/Pokot models, pulled and streamed by a Husika TTS server.
+export type Engine = 'cloud' | 'offline' | 'piper' | 'finetuned';
 
 export interface PiperModelSpec {
   onnx: string;
@@ -40,7 +43,7 @@ export interface Language {
   iso: string;          // ISO 3166-1 alpha-2 (lowercase) for the flag
   name: string;         // English name
   nativeName: string;   // Native script
-  engine: Engine;       // 'cloud' = Husika API, 'offline' = eSpeak NG
+  engine: Engine;       // 'cloud' = Husika API, 'offline' = eSpeak NG, 'finetuned' = in-house model
   voice: string;        // offline: eSpeak voice tag; cloud: API lang_code
   samples: string[];
 }
@@ -324,7 +327,17 @@ export const PIPER_LANGUAGES: Language[] = [
   },
 ];
 
-export const ALL_LANGUAGES = [...LANGUAGES, ...PIPER_LANGUAGES];
+export const FINETUNED_LANGUAGES: Language[] = FINETUNED_MODELS.map((m) => ({
+  code: m.code,
+  iso: m.iso,
+  name: m.name,
+  nativeName: m.nativeName,
+  engine: 'finetuned',
+  voice: m.code, // server language code, e.g. toq-clear
+  samples: m.samples,
+}));
+
+export const ALL_LANGUAGES = [...LANGUAGES, ...PIPER_LANGUAGES, ...FINETUNED_LANGUAGES];
 
 export const getLanguage = (code: string) =>
   ALL_LANGUAGES.find((l) => l.code === code);

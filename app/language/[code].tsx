@@ -13,8 +13,11 @@ import {
     useTheme,
 } from 'react-native-paper';
 
+import { ModelMetricsCard } from '@/components/model-metrics';
+import { getFinetunedModel } from '@/data/finetuned-models';
 import { getLanguage } from '@/data/languages';
 import { useNetworkStatus } from '@/hooks/use-network-status';
+import { useServedModels } from '@/hooks/use-served-models';
 import { useTTS } from '@/hooks/use-tts';
 
 export default function LanguageDetailScreen() {
@@ -24,8 +27,14 @@ export default function LanguageDetailScreen() {
   const language = getLanguage(code ?? '');
 
   const { status } = useNetworkStatus();
+  const isFinetuned = language?.engine === 'finetuned';
+  const finetuned = isFinetuned ? getFinetunedModel(code ?? '') : undefined;
   const blockedOffline =
-    status === 'offline' && language?.engine === 'cloud';
+    status === 'offline' && (language?.engine === 'cloud' || isFinetuned);
+
+  // A fine-tuned model only works when the server has it enabled.
+  const { served } = useServedModels(isFinetuned && status !== 'offline');
+  const notServed = isFinetuned && served !== null && !served.has(code ?? '');
 
 
   const [text, setText] = useState('');
@@ -46,10 +55,13 @@ export default function LanguageDetailScreen() {
   const isPiper = language.engine === 'piper';
   const engineLabel = isCloud
     ? 'Speedykom · Cloud'
+    : isFinetuned
+    ? 'Fine-tuned · Streamed'
     : isPiper
     ? 'Piper · On-device'
     : 'eSpeak NG · Offline';
   const isBusy = ttsStatus === 'loading' || ttsStatus === 'playing';
+  const speakDisabled = blockedOffline || notServed;
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
@@ -78,7 +90,7 @@ export default function LanguageDetailScreen() {
             style={[
               styles.engineChip,
               {
-                backgroundColor: isCloud
+                backgroundColor: isCloud || isFinetuned
                   ? theme.colors.primaryContainer
                   : isPiper
                   ? theme.colors.tertiaryContainer
@@ -90,7 +102,7 @@ export default function LanguageDetailScreen() {
               style={[
                 styles.engineChipText,
                 {
-                  color: isCloud
+                  color: isCloud || isFinetuned
                     ? theme.colors.onPrimaryContainer
                     : isPiper
                     ? theme.colors.onTertiaryContainer
@@ -104,7 +116,48 @@ export default function LanguageDetailScreen() {
           <Text variant="bodySmall" style={styles.voiceTag}>
             voice: {language.voice}
           </Text>
+          {finetuned?.recommended && (
+            <View style={styles.recoChip}>
+              <MaterialCommunityIcons name="star" size={14} color="#547742" />
+              <Text style={styles.recoText}>Best one to try first</Text>
+            </View>
+          )}
         </Surface>
+
+        {/* Fine-tuned model: where it comes from, and what it needs */}
+        {finetuned && (
+          <Surface style={styles.originCard} elevation={0}>
+            <MaterialCommunityIcons name="cloud-download-outline" size={20} color="#547742" />
+            <View style={{ flex: 1, marginLeft: 10 }}>
+              <Text style={styles.originTitle}>{finetuned.role}</Text>
+              <Text style={styles.originText}>
+                Pulled from Hugging Face by the server the first time you play it
+                {finetuned.downloadMb ? ` (about ${finetuned.downloadMb} MB)` : ''}, then streamed
+                to your phone. Model: {finetuned.repo.split('/')[1]}, step{' '}
+                {finetuned.step.toLocaleString('en-US')}.
+              </Text>
+            </View>
+          </Surface>
+        )}
+
+        {/* Optional model that the server has not enabled */}
+        {notServed && !blockedOffline && (
+          <Surface style={styles.blockedCard} elevation={0}>
+            <MaterialCommunityIcons name="server-off" size={22} color="#92400E" />
+            <View style={{ flex: 1, marginLeft: 10 }}>
+              <Text style={styles.blockedTitle}>Optional model, not enabled</Text>
+              <Text style={styles.blockedText}>
+                This server is not set up to pull this model.{' '}
+                {finetuned?.serverHint ?? 'Add it to the server’s model list to try it.'} The
+                metrics below still apply.
+              </Text>
+            </View>
+          </Surface>
+        )}
+
+        {/* High-level metrics */}
+        {finetuned && <ModelMetricsCard model={finetuned} />}
+        {finetuned && <View style={{ height: 20 }} />}
 
         {/* Offline-blocked notice for cloud voices */}
         {blockedOffline && (
@@ -131,13 +184,13 @@ export default function LanguageDetailScreen() {
         {language.samples.map((sample, i) => (
           <Pressable
             key={i}
-            onPress={() => !blockedOffline && !isBusy && speak(sample)}
-            disabled={blockedOffline || isBusy}
+            onPress={() => !speakDisabled && !isBusy && speak(sample)}
+            disabled={speakDisabled || isBusy}
           >
             <Surface
               style={[
                 styles.sampleCard,
-                blockedOffline && { opacity: 0.5 },
+                speakDisabled && { opacity: 0.5 },
               ]}
               elevation={1}
             >
@@ -158,7 +211,7 @@ export default function LanguageDetailScreen() {
                   icon={ttsStatus === 'playing' && activeText === sample ? 'volume-high' : 'play-circle'}
                   iconColor={theme.colors.primary}
                   size={32}
-                  disabled={blockedOffline || isBusy}
+                  disabled={speakDisabled || isBusy}
                   onPress={() => speak(sample)}
                   style={{ margin: 0 }}
                 />
@@ -183,7 +236,7 @@ export default function LanguageDetailScreen() {
             placeholder={`Write something in ${language.name}…`}
             value={text}
             onChangeText={setText}
-            editable={!blockedOffline}
+            editable={!speakDisabled}
             style={styles.input}
             outlineStyle={{ borderRadius: 12 }}
           />
@@ -194,7 +247,7 @@ export default function LanguageDetailScreen() {
             <Button
               mode="contained"
               icon={ttsStatus === 'loading' && activeText === text ? undefined : 'play'}
-              disabled={!text.trim() || blockedOffline || isBusy}
+              disabled={!text.trim() || speakDisabled || isBusy}
               onPress={() => speak(text)}
               style={styles.speakBtn}
               loading={ttsStatus === 'loading' && activeText === text}
@@ -207,6 +260,8 @@ export default function LanguageDetailScreen() {
         <Text variant="bodySmall" style={styles.footnote}>
           {blockedOffline
             ? 'Reconnect to enable this voice'
+            : notServed
+            ? 'This model is not enabled on the server'
             : 'Tap any phrase to preview · pull-to-refresh for new samples'}
         </Text>
       </ScrollView>
@@ -261,6 +316,27 @@ const styles = StyleSheet.create({
     padding: 12,
     marginBottom: 20,
   },
+  recoChip: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#E8F1DD',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  recoText: { fontSize: 12, fontWeight: '700', color: '#3E5A2D' },
+  originCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    backgroundColor: '#F1F4EC',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 20,
+  },
+  originTitle: { fontWeight: '700', color: '#1F2F12', fontSize: 14 },
+  originText: { color: '#44483D', fontSize: 12, marginTop: 4, lineHeight: 17 },
   blockedTitle: { fontWeight: '700', color: '#78350F', fontSize: 14 },
   blockedText: { color: '#92400E', fontSize: 12, marginTop: 2, lineHeight: 16 },
 

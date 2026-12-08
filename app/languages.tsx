@@ -8,6 +8,7 @@ import {
   Platform,
   Pressable,
   RefreshControl,
+  ScrollView,
   StyleSheet,
   UIManager,
   View,
@@ -17,7 +18,9 @@ import { Surface, Text, TextInput, useTheme } from "react-native-paper";
 
 import { ALL_LANGUAGES, type Engine, type Language } from "@/data/languages";
 import { useNetworkStatus } from "@/hooks/use-network-status";
+import { getFinetunedModel } from "@/data/finetuned-models";
 import { usePiperDownload } from "@/hooks/use-piper-download";
+import { useServedModels } from "@/hooks/use-served-models";
 
 if (
   Platform.OS === "android" &&
@@ -38,10 +41,11 @@ export default function LanguagesScreen() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterValue>("all");
   const [refreshing, setRefreshing] = useState(false);
+  const { served } = useServedModels(isOnline);
 
   // When connection drops, ensure user isn't stuck on the Cloud filter
   useEffect(() => {
-    if (isOffline && filter === "cloud") {
+    if (isOffline && (filter === "cloud" || filter === "finetuned")) {
       LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
       setFilter("all");
     }
@@ -72,6 +76,7 @@ export default function LanguagesScreen() {
             { value: "cloud", label: "Cloud" },
             { value: "offline", label: "Offline" },
             { value: "piper", label: "Piper" },
+            { value: "finetuned", label: "Fine-tuned" },
           ],
     [isOffline],
   );
@@ -82,6 +87,8 @@ export default function LanguagesScreen() {
       cloud: availableLanguages.filter((l) => l.engine === "cloud").length,
       offline: availableLanguages.filter((l) => l.engine === "offline").length,
       piper: availableLanguages.filter((l) => l.engine === "piper").length,
+      finetuned: availableLanguages.filter((l) => l.engine === "finetuned")
+        .length,
     }),
     [availableLanguages],
   );
@@ -137,7 +144,12 @@ export default function LanguagesScreen() {
           dense
         />
 
-        <View style={styles.filters}>
+        <ScrollView
+          style={{ marginTop: 14, marginBottom: 6 }}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filters}
+        >
           {filterPills.map((f) => {
             const active = filter === f.value;
             return (
@@ -186,7 +198,7 @@ export default function LanguagesScreen() {
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
       </View>
 
       <FlatList
@@ -213,6 +225,7 @@ export default function LanguagesScreen() {
             <LanguageRow
               language={item}
               onPress={() => router.push(`/language/${item.code}`)}
+              tag={finetunedTag(item, served)}
             />
           )
         }
@@ -264,6 +277,18 @@ function OnlineIndicator() {
   );
 }
 
+/** Small label on a fine-tuned row: the model to try first, or an optional one. */
+function finetunedTag(
+  language: Language,
+  served: Set<string> | null,
+): { text: string; tone: "reco" | "optional" } | undefined {
+  if (language.engine !== "finetuned") return undefined;
+  const model = getFinetunedModel(language.code);
+  if (model?.recommended) return { text: "Try first", tone: "reco" };
+  const enabled = served ? served.has(language.code) : false;
+  return { text: enabled ? "Optional · enabled" : "Optional", tone: "optional" };
+}
+
 function PiperRow({
   language,
   onPress,
@@ -297,9 +322,11 @@ function LanguageRow({
   downloadProgress = 0,
   onDownload,
   downloadError,
+  tag,
 }: {
   language: Language;
   onPress: () => void;
+  tag?: { text: string; tone: "reco" | "optional" };
   isDownloading?: boolean;
   isDownloaded?: boolean;
   downloadProgress?: number;
@@ -309,8 +336,9 @@ function LanguageRow({
   const theme = useTheme();
   const isCloud = language.engine === "cloud";
   const isPiper = language.engine === "piper";
+  const isFinetuned = language.engine === "finetuned";
 
-  const tintFg = isCloud
+  const tintFg = isCloud || isFinetuned
     ? theme.colors.onPrimaryContainer
     : isPiper
       ? theme.colors.onTertiaryContainer
@@ -318,11 +346,19 @@ function LanguageRow({
 
   const engineIcon = isCloud
     ? "cloud-outline"
-    : isPiper
+    : isFinetuned
+      ? "tune-variant"
+      : isPiper
       ? "download-circle-outline"
       : "download-outline";
 
-  const engineLabel = isCloud ? "Cloud" : isPiper ? "Piper" : "Offline";
+  const engineLabel = isCloud
+    ? "Cloud"
+    : isFinetuned
+      ? "Fine-tuned"
+      : isPiper
+        ? "Piper"
+        : "Offline";
 
   const handlePress = () => {
     if (isPiper && !isDownloaded) onDownload?.();
@@ -358,6 +394,25 @@ function LanguageRow({
             <Text style={[styles.rowEngine, { color: tintFg }]}>
               {engineLabel}
             </Text>
+            {tag && (
+              <View
+                style={[
+                  styles.rowTag,
+                  tag.tone === "reco"
+                    ? { backgroundColor: "#E8F1DD" }
+                    : { backgroundColor: theme.colors.surfaceVariant },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.rowTagText,
+                    { color: tag.tone === "reco" ? "#3E5A2D" : "#6B7266" },
+                  ]}
+                >
+                  {tag.text}
+                </Text>
+              </View>
+            )}
           </View>
         </View>
 
@@ -522,7 +577,7 @@ const styles = StyleSheet.create({
   searchOutline: { borderRadius: 14, borderColor: "#E5E8DE" },
 
   /* Filters */
-  filters: { flexDirection: "row", marginTop: 14, marginBottom: 6, gap: 8 },
+  filters: { flexDirection: "row", gap: 8, paddingRight: 20 },
   pill: {
     flexDirection: "row",
     alignItems: "center",
@@ -569,10 +624,18 @@ const styles = StyleSheet.create({
   flag: { borderRadius: 4 },
   rowBody: { flex: 1 },
   rowNative: { fontWeight: "700" },
-  rowMeta: { flexDirection: "row", alignItems: "center", marginTop: 3 },
+  rowMeta: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", rowGap: 4, marginTop: 3 },
   rowName: { opacity: 0.6 },
   dot: { marginHorizontal: 6, opacity: 0.4 },
   rowEngine: { fontSize: 12, fontWeight: "600" },
+
+  rowTag: {
+    marginLeft: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  rowTagText: { fontSize: 10, fontWeight: "700", letterSpacing: 0.3 },
 
   /* Downloaded ready state */
   rowRight: {
